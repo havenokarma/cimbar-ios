@@ -77,6 +77,22 @@
       cursor: none !important;
     }
 
+    /* iOS: once a file is loaded, hide the drop-zone text completely and give
+       the canvas an opaque background so nothing shows through between frames */
+    #dragdrop.active .drop-message {
+      display: none !important;
+    }
+
+    #dragdrop.active #canvas {
+      background-color: #ffffff;
+    }
+
+    body {
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+    }
+
     .drop-message {
       position: absolute;
       inset: 0;
@@ -361,7 +377,7 @@
   </style>
 
   <div id="status"></div>
-  <div id="dragdrop" class="dragdrop" title="Drag and drop a file" onclick="Main.clickNav()">
+  <div id="dragdrop" class="dragdrop" onclick="Main.clickNav()">
     <div class="drop-message">
       <p class="msg-default">⌜ Tap to start! ⌟</p>
       <p class="msg-error">⌜ Error! WebGL is not enabled :( ⌟</p>
