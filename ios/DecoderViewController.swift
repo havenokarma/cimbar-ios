@@ -1,8 +1,10 @@
 import UIKit
 import AVFoundation
+import PhotosUI
+import UniformTypeIdentifiers
 
 final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSampleBufferDelegate,
-                                   UIDocumentPickerDelegate {
+                                   UIDocumentPickerDelegate, PHPickerViewControllerDelegate {
     // capture
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "org.cimbar.session")
@@ -17,6 +19,7 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
     private let progressView = ProgressBarsView()
     private let modeButton = UIButton(type: .system)
     private let sendButton = UIButton(type: .system)
+    private let importButton = UIButton(type: .system)
     private let statusLabel = UILabel()
     private let hintLabel = UILabel()
     private let debugLabel = UILabel()
@@ -39,6 +42,14 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
     private var watchdogTimer: Timer?
     private var debugTimer: Timer?
     private var startRetries = 0
+    private let videoLock = NSLock()
+    private var _videoDecoding = false
+    private var videoDecoding: Bool {
+        get { videoLock.lock(); defer { videoLock.unlock() }; return _videoDecoding }
+        set { videoLock.lock(); _videoDecoding = newValue; videoLock.unlock() }
+    }
+    private var pickerIsImport = false
+    private let mediaQueue = DispatchQueue(label: "org.cimbar.video", qos: .userInitiated)
 
     private let modeNames: [Int: String] = [4: "4C", 66: "Bu", 67: "Bm", 68: "B"]
 
@@ -234,6 +245,7 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
     }
 
     private func updateDebugLabel() {
+        if videoDecoding { return }
         let auth: String
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized: auth = "ok"
@@ -298,6 +310,15 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
         NSLayoutConstraint.activate([
             topBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
             topBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+        ])
+
+        stylePillButton(importButton, title: "Import Video")
+        importButton.addTarget(self, action: #selector(importVideoTapped), for: .touchUpInside)
+        importButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(importButton)
+        NSLayoutConstraint.activate([
+            importButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
+            importButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
         ])
 
         statusLabel.text = ""
@@ -493,6 +514,7 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
+        if videoDecoding { return }
         frameCounter.bump()
         let now = CFAbsoluteTimeGetCurrent()
         if now - lastFrameTime < minFrameInterval { return }
@@ -551,6 +573,194 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
         }
     }
 
+    // MARK: - Import video (decode from a screen recording, no camera)
+
+    @objc private func importVideoTapped() {
+        guard !videoDecoding, presentedViewController == nil else { return }
+        let sheet = UIAlertController(title: "Import video",
+                                      message: "Decode a screen recording of cimbar codes (no camera needed).",
+                                      preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "From Photos (screen recording)", style: .default) { [weak self] _ in
+            self?.presentPhotoPicker()
+        })
+        sheet.addAction(UIAlertAction(title: "From Files", style: .default) { [weak self] _ in
+            self?.presentFilePickerForImport()
+        })
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = importButton
+            pop.sourceRect = importButton.bounds
+        }
+        present(sheet, animated: true)
+    }
+
+    private func presentPhotoPicker() {
+        var cfg = PHPickerConfiguration()
+        cfg.filter = .videos
+        cfg.selectionLimit = 1
+        let p = PHPickerViewController(configuration: cfg)
+        p.delegate = self
+        present(p, animated: true)
+    }
+
+    private func presentFilePickerForImport() {
+        pickerIsImport = true
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie], asCopy: true)
+        picker.delegate = self
+        picker.modalPresentationStyle = .formSheet
+        present(picker, animated: true)
+    }
+
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        picker.dismiss(animated: true)
+        guard let item = results.first?.itemProvider else { return }
+        let type = UTType.movie.identifier
+        guard item.hasItemConformingToTypeIdentifier(type) else {
+            statusLabel.text = "Not a video"
+            return
+        }
+        statusLabel.text = "Loading video…"
+        item.loadFileRepresentation(forTypeIdentifier: type) { [weak self] url, error in
+            guard let self = self else { return }
+            guard let url = url else {
+                DispatchQueue.main.async { self.statusLabel.text = "Could not load video: \(error?.localizedDescription ?? "unknown")" }
+                return
+            }
+            // the provider URL is temporary — copy it before using
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("cimbar-import-\(UUID().uuidString).mov")
+            do {
+                try FileManager.default.copyItem(at: url, to: tmp)
+            } catch {
+                DispatchQueue.main.async { self.statusLabel.text = "Could not copy video" }
+                return
+            }
+            DispatchQueue.main.async { self.decodeVideo(at: tmp) }
+        }
+    }
+
+    private func decodeVideo(at url: URL) {
+        guard !videoDecoding else { return }
+        videoDecoding = true
+        stopTimers()
+        stopSession()
+        importButton.isEnabled = false
+        statusLabel.text = "Decoding video…"
+        hintLabel.text = "Reading video frames (no camera)"
+        setDebug("video decode started: \(url.lastPathComponent)")
+
+        mediaQueue.async { [weak self] in
+            guard let self = self else { return }
+            cfc_shutdown()
+            let asset = AVURLAsset(url: url)
+            guard let track = asset.tracks(withMediaType: .video).first else {
+                self.finishVideo(nil, message: "No video track in file")
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            guard let reader = try? AVAssetReader(asset: asset) else {
+                self.finishVideo(nil, message: "Cannot open video")
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            let settings: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)]
+            let out = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+            out.alwaysCopiesSampleData = false
+            guard reader.canAdd(out) else {
+                self.finishVideo(nil, message: "Cannot decode video")
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            reader.add(out)
+            guard reader.startReading() else {
+                self.finishVideo(nil, message: "Video read error: \(reader.error?.localizedDescription ?? "unknown")")
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+
+            let duration = CMTimeGetSeconds(asset.duration)
+            let dataPath = self.incomingDir.path
+            var completedName: String? = nil
+            var lastPts = -1.0
+            var processed = 0
+            var lastUiUpdate = 0.0
+            while reader.status == .reading {
+                guard let sb = out.copyNextSampleBuffer() else { break }
+                let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb))
+                // cap at ~25 frames/sec of video time
+                if pts.isFinite && lastPts >= 0 && pts - lastPts < 0.04 { continue }
+                if pts.isFinite { lastPts = pts }
+                guard let pb = CMSampleBufferGetImageBuffer(sb) else { continue }
+                CVPixelBufferLockBaseAddress(pb, .readOnly)
+                defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+                guard let base = CVPixelBufferGetBaseAddress(pb) else { continue }
+                let width = CVPixelBufferGetWidth(pb)
+                let height = CVPixelBufferGetHeight(pb)
+                let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+
+                var completedBuf = [CChar](repeating: 0, count: 1024)
+                var detected: Int32 = 0
+                var status: Int32 = 0
+                var progress = [Double](repeating: 0, count: 32)
+                var progressCount: Int32 = 32
+                let mode = self.modeVal
+                let res = dataPath.withCString { cpath in
+                    cfc_process_bgra(base.assumingMemoryBound(to: UInt8.self),
+                                     Int32(width), Int32(height), Int32(bytesPerRow),
+                                     cpath, Int32(mode),
+                                     &completedBuf, Int32(completedBuf.count),
+                                     &detected, &status,
+                                     &progress, &progressCount)
+                }
+                processed += 1
+                let progressSlice = Array(progress.prefix(Int(max(0, progressCount))))
+                let detectedVal = Int(detected)
+                let statusVal = Int(status)
+                let pct = (pts.isFinite && duration > 0) ? Int(max(0, min(100, pts / duration * 100))) : 0
+                if res == 1 {
+                    completedName = String(cString: completedBuf)
+                    break
+                }
+                if pts.isFinite && pts - lastUiUpdate >= 0.25 {
+                    lastUiUpdate = pts
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self = self else { return }
+                        self.apply(status: statusVal, detected: detectedVal, progress: progressSlice, completedName: nil)
+                        self.statusLabel.text = "Decoding video… \(pct)%"
+                    }
+                }
+            }
+            if reader.status == .failed {
+                NSLog("cfc video read failed: \(reader.error?.localizedDescription ?? "unknown")")
+            }
+            try? FileManager.default.removeItem(at: url)
+            self.finishVideo(completedName, message: "Video ended: not enough valid frames to rebuild the file", processed: processed)
+        }
+    }
+
+    private func finishVideo(_ completed: String?, message: String?, processed: Int = 0) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.setDebug("video frames processed: \(processed)")
+            if let completed = completed {
+                self.videoDecoding = false
+                self.importButton.isEnabled = true
+                self.statusLabel.text = ""
+                self.presentExport(named: completed)
+            } else {
+                self.mediaQueue.async { cfc_shutdown() }
+                self.videoDecoding = false
+                self.importButton.isEnabled = true
+                self.statusLabel.text = message ?? "Video ended"
+                self.hintLabel.text = "Point the camera at an animated cimbar code.  Swipe up to send."
+                self.retryStartSoon()
+            }
+        }
+    }
+
+    private func setDebug(_ text: String) {
+        debugLabel.text = text
+    }
+
     // MARK: - Saving the received file
 
     private func presentExport(named name: String) {
@@ -568,10 +778,19 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        finishExport()
+        if pickerIsImport {
+            pickerIsImport = false
+            if let url = urls.first { decodeVideo(at: url) }
+        } else {
+            finishExport()
+        }
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        if pickerIsImport {
+            pickerIsImport = false
+            return
+        }
         finishExport()
     }
 
@@ -582,6 +801,11 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
         if let files = try? FileManager.default.contentsOfDirectory(at: incomingDir,
                                                                    includingPropertiesForKeys: nil) {
             for f in files { try? FileManager.default.removeItem(at: f) }
+        }
+        // reset decoder state and bring the camera back
+        sessionQueue.async { [weak self] in
+            cfc_shutdown()
+            DispatchQueue.main.async { self?.startSessionWhenReady() }
         }
     }
 }
