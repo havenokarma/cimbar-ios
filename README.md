@@ -32,6 +32,12 @@ Workflow `.github/workflows/ios.yml` на `macos-15`:
 
 Локальная сборка на Mac — те же шаги (см. workflow).
 
+## Готовый артефакт
+
+- Actions: https://github.com/havenokarma/cimbar-ios/actions
+- Релиз: https://github.com/havenokarma/cimbar-ios/releases/latest
+  (файл `Cimbar-unsigned.ipa`, arm64, 3.7 МБ, iOS 15.0+)
+
 ## Установка на iPhone
 
 Артефакт — неподписанный IPA (`Cimbar-unsigned.ipa`). Подписать своим Apple ID можно:
@@ -51,3 +57,13 @@ Bundle ID: `org.cimbar.camerafilecopy`, версия `0.6.8`, минимум iOS
    Внизу полосы прогресса. По завершении — системный выбор места сохранения (Файлы).
 2. Send: свайп вверх / Send → ☰ → Find File → выбрать файл. На экране — анимированный
    cimbar (wasm-энкодер из libcimbar). Свайп вниз / ✕ → назад к камере.
+
+## Что проверено
+
+- GitHub Actions `macos-15`: сборка libcimbar/OpenCV под arm64 + `xcodebuild archive`
+  + упаковка IPA — успешно (2 мин 18 с).
+- IPA: Mach-O arm64, символы `MultiThreadedDecoder`, `CimbReader`, `Scanner`, OpenCV;
+  в бандле `web/` (wasm-энкодер) и иконка из APK; `MinimumOSVersion = 15.0`.
+- Нативный декодер (те же исходники `cfc_bridge.cpp` + libcimbar) прогнан на Linux:
+  22 кадра от wasm-энкодера → автодетект режима `68 (B)` → файл 20 000 байт совпал
+  с исходным байт-в-байт (см. `scripts/host_test/`).
