@@ -13,6 +13,8 @@ targets:
     platform: iOS
     sources:
       - path: ios
+        excludes:
+          - "Info.plist"
       - path: web
         type: folder
         buildPhase: resources

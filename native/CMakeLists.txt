@@ -10,6 +10,9 @@ set(DISABLE_TESTS true CACHE BOOL "" FORCE)
 set(CPPFILESYSTEM "" CACHE STRING "" FORCE)
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION FALSE)
 
+# zstd skippable-frame API used by libcimbar's header check
+add_compile_definitions(ZSTD_STATIC_LINKING_ONLY)
+
 set(CFC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/cfc)
 set(libcimbar_SOURCE_DIR ${CFC_DIR}/libcimbar)
 
@@ -22,6 +25,8 @@ include_directories(
   ${CFC_DIR}
   ${libcimbar_SOURCE_DIR}/src/lib
   ${libcimbar_SOURCE_DIR}/src/third_party_lib
+  ${libcimbar_SOURCE_DIR}/src/third_party_lib/wirehair/include
+  ${libcimbar_SOURCE_DIR}/src/third_party_lib/libcorrect/include
 )
 
 set(PROJECTS

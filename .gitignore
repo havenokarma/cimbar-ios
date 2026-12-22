@@ -3,3 +3,4 @@ opencv/
 build/
 Cimbar.xcodeproj/
 .DS_Store
+opencv_headers/

@@ -404,29 +404,30 @@ final class GuidanceView: UIView {
         ctx.setStrokeColor(UIColor.black.cgColor)
         ctx.setLineWidth(max(1, outlineWidth))
         let oo = outlineWidth / 2
-        for (cx, cy, dx, dy) in [(lx, ty, 1.0, 1.0), (rx, ty, -1.0, 1.0),
-                                 (lx, by, 1.0, -1.0), (rx, by, -1.0, -1.0)] {
+        let corners: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+            (lx, ty, 1, 1), (rx, ty, -1, 1), (lx, by, 1, -1), (rx, by, -1, -1),
+        ]
+        for (cx, cy, dx, dy) in corners {
             ctx.move(to: CGPoint(x: cx, y: cy))
             ctx.addLine(to: CGPoint(x: cx + CGFloat(dx) * guideLength, y: cy))
             ctx.move(to: CGPoint(x: cx, y: cy))
             ctx.addLine(to: CGPoint(x: cx, y: cy + CGFloat(dy) * guideLength))
-            ctx.move(to: CGPoint(x: cx - CGFloat(dx) * oo, y: cy - CGFloat(dy) * oo))
-            ctx.addLine(to: CGPoint(x: cx + CGFloat(dx) * guideLength - CGFloat(dx) * oo,
-                                    y: cy - CGFloat(dy) * oo))
-            ctx.move(to: CGPoint(x: cx - CGFloat(dx) * oo, y: cy - CGFloat(dy) * oo))
-            ctx.addLine(to: CGPoint(x: cx - CGFloat(dx) * oo,
-                                    y: cy + CGFloat(dy) * guideLength - CGFloat(dy) * oo))
+            ctx.move(to: CGPoint(x: cx - dx * oo, y: cy - dy * oo))
+            ctx.addLine(to: CGPoint(x: cx + dx * guideLength - dx * oo,
+                                    y: cy - dy * oo))
+            ctx.move(to: CGPoint(x: cx - dx * oo, y: cy - dy * oo))
+            ctx.addLine(to: CGPoint(x: cx - dx * oo,
+                                    y: cy + dy * guideLength - dy * oo))
             ctx.strokePath()
         }
         // colored guide lines
         ctx.setStrokeColor(color.cgColor)
         ctx.setLineWidth(max(1, guideWidth))
-        for (cx, cy, dx, dy) in [(lx, ty, 1.0, 1.0), (rx, ty, -1.0, 1.0),
-                                 (lx, by, 1.0, -1.0), (rx, by, -1.0, -1.0)] {
+        for (cx, cy, dx, dy) in corners {
             ctx.move(to: CGPoint(x: cx, y: cy))
-            ctx.addLine(to: CGPoint(x: cx + CGFloat(dx) * guideLength, y: cy))
+            ctx.addLine(to: CGPoint(x: cx + dx * guideLength, y: cy))
             ctx.move(to: CGPoint(x: cx, y: cy))
-            ctx.addLine(to: CGPoint(x: cx, y: cy + CGFloat(dy) * guideLength))
+            ctx.addLine(to: CGPoint(x: cx, y: cy + dy * guideLength))
             ctx.strokePath()
         }
     }
