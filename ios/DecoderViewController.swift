@@ -9,6 +9,8 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
     private let frameQueue = DispatchQueue(label: "org.cimbar.frames")
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var videoOutput: AVCaptureVideoDataOutput?
+    // session state — only touched on sessionQueue
+    private var sessionConfigured = false
 
     // overlays
     private let guidanceView = GuidanceView()
@@ -17,6 +19,7 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
     private let sendButton = UIButton(type: .system)
     private let statusLabel = UILabel()
     private let hintLabel = UILabel()
+    private let debugLabel = UILabel()
 
     // state
     private let incomingDir: URL
@@ -31,13 +34,33 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
     private var lastFrameTime: CFAbsoluteTime = 0
     private let minFrameInterval: TimeInterval = 1.0 / 15.0
     private var isExporting = false
-    private var sessionConfigured = false
-    private var previewContainer: UIView?
     private var openSettingsButton: UIButton?
-    private var framesSeen = false
+    private let frameCounter = FrameCounter()
     private var watchdogTimer: Timer?
+    private var debugTimer: Timer?
+    private var startRetries = 0
 
     private let modeNames: [Int: String] = [4: "4C", 66: "Bu", 67: "Bm", 68: "B"]
+
+    final class FrameCounter {
+        private let lock = NSLock()
+        private var value = 0
+        private var last = 0
+        func bump() {
+            lock.lock()
+            value += 1
+            lock.unlock()
+        }
+        var count: Int {
+            lock.lock(); defer { lock.unlock() }; return value
+        }
+        func pump() {
+            lock.lock(); last = value; lock.unlock()
+        }
+        var isFlowing: Bool {
+            lock.lock(); defer { lock.unlock() }; return value > last
+        }
+    }
 
     init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -58,7 +81,6 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
         super.viewDidLoad()
         view.backgroundColor = .black
         buildUI()
-        configureSessionIfNeeded()
         UIApplication.shared.isIdleTimerDisabled = true
     }
 
@@ -70,11 +92,18 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
                                                name: UIApplication.didBecomeActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(willResignActive),
                                                name: UIApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(sessionRuntimeError(_:)),
+                                               name: .AVCaptureSessionRuntimeError, object: session)
+        NotificationCenter.default.addObserver(self, selector: #selector(sessionInterrupted(_:)),
+                                               name: .AVCaptureSessionWasInterrupted, object: session)
+        NotificationCenter.default.addObserver(self, selector: #selector(sessionInterruptionEnded(_:)),
+                                               name: .AVCaptureSessionInterruptionEnded, object: session)
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         NotificationCenter.default.removeObserver(self)
+        stopTimers()
         stopSession()
     }
 
@@ -84,9 +113,39 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
     }
 
     @objc private func willResignActive() {
-        watchdogTimer?.invalidate()
-        watchdogTimer = nil
+        stopTimers()
         stopSession()
+    }
+
+    @objc private func sessionRuntimeError(_ note: Notification) {
+        let err = note.userInfo?[AVCaptureSessionErrorKey] as? Error
+        let msg = err?.localizedDescription ?? "unknown error"
+        NSLog("cfc session runtime error: \(msg)")
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.statusLabel.text = "Camera error: \(msg)\nRetrying…"
+            self.retryStartSoon()
+        }
+    }
+
+    @objc private func sessionInterrupted(_ note: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            self?.statusLabel.text = "Camera interrupted…"
+        }
+    }
+
+    @objc private func sessionInterruptionEnded(_ note: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.statusLabel.text = ""
+            self.startSessionWhenReady()
+        }
+    }
+
+    private func retryStartSoon() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.startSessionWhenReady()
+        }
     }
 
     // MARK: - Camera permission
@@ -95,8 +154,7 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             hidePermissionUI()
-            configureSessionIfNeeded()
-            startSession()
+            startSessionWhenReady()
         case .notDetermined:
             statusLabel.text = "Requesting camera access…"
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
@@ -104,8 +162,7 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
                     guard let self = self else { return }
                     if granted {
                         self.statusLabel.text = ""
-                        self.configureSessionIfNeeded()
-                        self.startSession()
+                        self.startSessionWhenReady()
                     } else {
                         self.showPermissionDenied()
                     }
@@ -151,31 +208,56 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
         }
     }
 
-    private func startWatchdog() {
+    // MARK: - Timers / diagnostics
+
+    private func stopTimers() {
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
+        debugTimer?.invalidate()
+        debugTimer = nil
+    }
+
+    private func startTimers() {
         watchdogTimer?.invalidate()
         watchdogTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
             guard let self = self else { return }
-            if !self.framesSeen && self.session.isRunning {
-                let auth = AVCaptureDevice.authorizationStatus(for: .video)
-                let authStr: String
-                switch auth {
-                case .authorized: authStr = "authorized"
-                case .denied: authStr = "denied"
-                case .restricted: authStr = "restricted"
-                default: authStr = "notDetermined"
-                }
-                NSLog("cfc watchdog: no camera frames. auth=\(authStr) running=\(self.session.isRunning) inputs=\(self.session.inputs.count) outputs=\(self.session.outputs.count)")
-                self.statusLabel.text = "No camera frames yet (auth: \(authStr)).\nTry switching apps and back, or reinstall."
+            if self.frameCounter.count == 0 && self.session.isRunning {
+                self.statusLabel.text = "No camera frames yet.\nCheck camera permission in Settings → Cimbar."
+            }
+        }
+        debugTimer?.invalidate()
+        frameCounter.pump()
+        debugTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.updateDebugLabel()
+        }
+        updateDebugLabel()
+    }
+
+    private func updateDebugLabel() {
+        let auth: String
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: auth = "ok"
+        case .denied: auth = "denied"
+        case .restricted: auth = "restricted"
+        default: auth = "ask"
+        }
+        let flowing = frameCounter.isFlowing
+        frameCounter.pump()
+        let frames = frameCounter.count
+        debugLabel.text = "cam \(auth) | inputs \(session.inputs.count) | outputs \(session.outputs.count) | running \(session.isRunning ? 1 : 0) | frames \(frames) \(flowing ? "+" : "-")"
+        if frames > 0 {
+            if statusLabel.text?.hasPrefix("No camera frames") == true ||
+               statusLabel.text == "Requesting camera access…" {
+                statusLabel.text = ""
             }
         }
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        let bounds = (previewContainer ?? view).bounds
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        previewLayer?.frame = bounds
+        previewLayer?.frame = view.bounds
         CATransaction.commit()
         guidanceView.frame = view.bounds
         progressView.frame = view.bounds
@@ -185,29 +267,22 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
     // MARK: - UI
 
     private func buildUI() {
-        let previewContainer = UIView()
-        previewContainer.backgroundColor = .black
-        previewContainer.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(previewContainer)
-        self.previewContainer = previewContainer
-        NSLayoutConstraint.activate([
-            previewContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            previewContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            previewContainer.topAnchor.constraint(equalTo: view.topAnchor),
-            previewContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-        ])
-
+        // camera preview at the very bottom of the hierarchy
         let pl = AVCaptureVideoPreviewLayer(session: session)
         pl.videoGravity = .resizeAspectFill
         pl.frame = view.bounds
-        previewContainer.layer.addSublayer(pl)
+        view.layer.insertSublayer(pl, at: 0)
         self.previewLayer = pl
 
         guidanceView.isUserInteractionEnabled = false
+        guidanceView.isOpaque = false
+        guidanceView.backgroundColor = .clear
         guidanceView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(guidanceView)
 
         progressView.isUserInteractionEnabled = false
+        progressView.isOpaque = false
+        progressView.backgroundColor = .clear
         progressView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(progressView)
 
@@ -237,6 +312,19 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
             statusLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 58),
             statusLabel.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 16),
             statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -16),
+        ])
+
+        debugLabel.text = ""
+        debugLabel.textColor = UIColor(white: 1.0, alpha: 0.7)
+        debugLabel.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+        debugLabel.textAlignment = .left
+        debugLabel.numberOfLines = 2
+        debugLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(debugLabel)
+        NSLayoutConstraint.activate([
+            debugLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            debugLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -34),
+            debugLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
         ])
 
         hintLabel.text = "Point the camera at an animated cimbar code.  Swipe up to send."
@@ -291,75 +379,92 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
         present(vc, animated: true)
     }
 
-    // MARK: - Capture session
+    // MARK: - Capture session (all on sessionQueue)
 
-    private func configureSessionIfNeeded() {
-        guard !sessionConfigured else { return }
-        sessionConfigured = true
+    private func startSessionWhenReady() {
+        // AVCaptureSession refuses to start while the app is not active
+        // (e.g. right after a permission alert or app switcher).
+        guard UIApplication.shared.applicationState == .active else { return }
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
-            self.session.beginConfiguration()
-            if self.session.canSetSessionPreset(.hd1920x1080) {
-                self.session.sessionPreset = .hd1920x1080
-            } else if self.session.canSetSessionPreset(.high) {
-                self.session.sessionPreset = .high
+            if !self.sessionConfigured {
+                self.configureSessionLocked()
+                self.sessionConfigured = true
             }
-
-            guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-                    ?? AVCaptureDevice.default(for: .video) else {
-                self.session.commitConfiguration()
-                DispatchQueue.main.async { [weak self] in
-                    self?.statusLabel.text = "No camera device found"
-                }
-                return
-            }
-            if let input = try? AVCaptureDeviceInput(device: device), self.session.canAddInput(input) {
-                self.session.addInput(input)
-            } else {
-                self.session.commitConfiguration()
-                DispatchQueue.main.async { [weak self] in
-                    self?.statusLabel.text = "Could not open the camera (input error)"
-                }
-                return
-            }
-            let output = AVCaptureVideoDataOutput()
-            output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)]
-            output.alwaysDiscardsLateVideoFrames = true
-            output.setSampleBufferDelegate(self, queue: self.frameQueue)
-            if self.session.canAddOutput(output) {
-                self.session.addOutput(output)
-                self.videoOutput = output
-            }
-            if let conn = output.connection(with: .video), conn.isVideoOrientationSupported {
-                conn.videoOrientation = .landscapeRight
-            }
-            if (try? device.lockForConfiguration()) != nil {
-                if device.isFocusModeSupported(.continuousAutoFocus) {
-                    device.focusMode = .continuousAutoFocus
-                }
-                if device.isExposureModeSupported(.continuousAutoExposure) {
-                    device.exposureMode = .continuousAutoExposure
-                }
-                device.unlockForConfiguration()
-            }
-            self.session.commitConfiguration()
-        }
-    }
-
-    private func startSession() {
-        sessionQueue.async { [weak self] in
-            guard let self = self else { return }
             if !self.session.isRunning {
                 self.session.startRunning()
             }
-            DispatchQueue.main.async {
-                if self.session.isRunning {
-                    self.startWatchdog()
-                } else {
-                    self.statusLabel.text = "Camera session failed to start"
+            let running = self.session.isRunning
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if running {
+                    self.startRetries = 0
+                    if self.statusLabel.text?.hasPrefix("Camera error") == true ||
+                       self.statusLabel.text == "Camera interrupted…" {
+                        self.statusLabel.text = ""
+                    }
+                    self.startTimers()
+                } else if UIApplication.shared.applicationState == .active {
+                    self.startRetries += 1
+                    if self.startRetries <= 3 {
+                        self.statusLabel.text = "Starting camera…"
+                        self.retryStartSoon()
+                    } else {
+                        self.statusLabel.text = "Camera session failed to start\n(see diagnostics below)"
+                    }
                 }
             }
         }
+    }
+
+    private func configureSessionLocked() {
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
+        session.beginConfiguration()
+        if session.canSetSessionPreset(.hd1920x1080) {
+            session.sessionPreset = .hd1920x1080
+        } else if session.canSetSessionPreset(.high) {
+            session.sessionPreset = .high
+        }
+
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+                ?? AVCaptureDevice.default(for: .video) else {
+            session.commitConfiguration()
+            DispatchQueue.main.async { [weak self] in
+                self?.statusLabel.text = "No camera device found"
+            }
+            return
+        }
+        guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else {
+            session.commitConfiguration()
+            DispatchQueue.main.async { [weak self] in
+                self?.statusLabel.text = "Could not open the camera (input error)"
+            }
+            return
+        }
+        session.addInput(input)
+
+        let output = AVCaptureVideoDataOutput()
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)]
+        output.alwaysDiscardsLateVideoFrames = true
+        output.setSampleBufferDelegate(self, queue: frameQueue)
+        if session.canAddOutput(output) {
+            session.addOutput(output)
+            videoOutput = output
+        }
+        if let conn = output.connection(with: .video), conn.isVideoOrientationSupported {
+            conn.videoOrientation = .landscapeRight
+        }
+        if (try? device.lockForConfiguration()) != nil {
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
+            if device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
+            }
+            device.unlockForConfiguration()
+        }
+        session.commitConfiguration()
     }
 
     private func stopSession() {
@@ -388,18 +493,7 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
-        if !framesSeen {
-            framesSeen = true
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                self.watchdogTimer?.invalidate()
-                self.watchdogTimer = nil
-                if self.statusLabel.text?.hasPrefix("No camera frames") == true ||
-                   self.statusLabel.text == "Requesting camera access…" {
-                    self.statusLabel.text = ""
-                }
-            }
-        }
+        frameCounter.bump()
         let now = CFAbsoluteTimeGetCurrent()
         if now - lastFrameTime < minFrameInterval { return }
         lastFrameTime = now
@@ -485,7 +579,6 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
         isExporting = false
         statusLabel.text = ""
         hintLabel.text = "Point the camera at an animated cimbar code.  Swipe up to send."
-        // clean up temp files once exported
         if let files = try? FileManager.default.contentsOfDirectory(at: incomingDir,
                                                                    includingPropertiesForKeys: nil) {
             for f in files { try? FileManager.default.removeItem(at: f) }
@@ -525,18 +618,18 @@ final class GuidanceView: UIView {
         let by = h - guideOffset - guideWidth - yextra
 
         ctx.setLineCap(.butt)
+        let corners: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+            (lx, ty, 1, 1), (rx, ty, -1, 1), (lx, by, 1, -1), (rx, by, -1, -1),
+        ]
         // black outline: L shapes slightly outside
         ctx.setStrokeColor(UIColor.black.cgColor)
         ctx.setLineWidth(max(1, outlineWidth))
         let oo = outlineWidth / 2
-        let corners: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
-            (lx, ty, 1, 1), (rx, ty, -1, 1), (lx, by, 1, -1), (rx, by, -1, -1),
-        ]
         for (cx, cy, dx, dy) in corners {
             ctx.move(to: CGPoint(x: cx, y: cy))
-            ctx.addLine(to: CGPoint(x: cx + CGFloat(dx) * guideLength, y: cy))
+            ctx.addLine(to: CGPoint(x: cx + dx * guideLength, y: cy))
             ctx.move(to: CGPoint(x: cx, y: cy))
-            ctx.addLine(to: CGPoint(x: cx, y: cy + CGFloat(dy) * guideLength))
+            ctx.addLine(to: CGPoint(x: cx, y: cy + dy * guideLength))
             ctx.move(to: CGPoint(x: cx - dx * oo, y: cy - dy * oo))
             ctx.addLine(to: CGPoint(x: cx + dx * guideLength - dx * oo,
                                     y: cy - dy * oo))
