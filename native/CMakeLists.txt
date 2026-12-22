@@ -10,8 +10,9 @@ set(DISABLE_TESTS true CACHE BOOL "" FORCE)
 set(CPPFILESYSTEM "" CACHE STRING "" FORCE)
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION FALSE)
 
-# zstd skippable-frame API used by libcimbar's header check
-add_compile_definitions(ZSTD_STATIC_LINKING_ONLY)
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  add_compile_definitions(IOS)
+endif()
 
 set(CFC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/cfc)
 set(libcimbar_SOURCE_DIR ${CFC_DIR}/libcimbar)
@@ -56,3 +57,5 @@ endforeach()
 add_subdirectory(${CFC_DIR}/concurrent ${CMAKE_BINARY_DIR}/concurrent)
 
 add_library(cfc_bridge STATIC cfc_bridge.cpp)
+# zstd skippable-frame API used by libcimbar's header check
+target_compile_definitions(cfc_bridge PRIVATE ZSTD_STATIC_LINKING_ONLY)

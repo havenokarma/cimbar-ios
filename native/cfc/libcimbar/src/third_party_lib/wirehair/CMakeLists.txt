@@ -55,7 +55,7 @@ set(GEN_TABLES
         gf256.h
         )
 
-if(NOT ANDROID AND NOT USE_WASM)
+if(NOT ANDROID AND NOT USE_WASM AND NOT IOS AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set(ARCH_NATIVE "-march=native")
 endif()
 
