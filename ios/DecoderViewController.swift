@@ -32,6 +32,10 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
     private let minFrameInterval: TimeInterval = 1.0 / 15.0
     private var isExporting = false
     private var sessionConfigured = false
+    private var previewContainer: UIView?
+    private var openSettingsButton: UIButton?
+    private var framesSeen = false
+    private var watchdogTimer: Timer?
 
     private let modeNames: [Int: String] = [4: "4C", 66: "Bu", 67: "Bm", 68: "B"]
 
@@ -61,7 +65,7 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         UIApplication.shared.isIdleTimerDisabled = true
-        startSession()
+        ensureCameraAccess()
         NotificationCenter.default.addObserver(self, selector: #selector(didBecomeActive),
                                                name: UIApplication.didBecomeActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(willResignActive),
@@ -76,16 +80,103 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
 
     @objc private func didBecomeActive() {
         UIApplication.shared.isIdleTimerDisabled = true
-        startSession()
+        ensureCameraAccess()
     }
 
     @objc private func willResignActive() {
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
         stopSession()
+    }
+
+    // MARK: - Camera permission
+
+    private func ensureCameraAccess() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            hidePermissionUI()
+            configureSessionIfNeeded()
+            startSession()
+        case .notDetermined:
+            statusLabel.text = "Requesting camera access…"
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if granted {
+                        self.statusLabel.text = ""
+                        self.configureSessionIfNeeded()
+                        self.startSession()
+                    } else {
+                        self.showPermissionDenied()
+                    }
+                }
+            }
+        default:
+            showPermissionDenied()
+        }
+    }
+
+    private func showPermissionDenied() {
+        statusLabel.text = "Camera access is disabled.\nEnable it in Settings → Cimbar → Camera, then return here."
+        if openSettingsButton == nil {
+            let b = UIButton(type: .system)
+            b.setTitle("Open Settings", for: .normal)
+            b.setTitleColor(.black, for: .normal)
+            b.titleLabel?.font = .systemFont(ofSize: 16, weight: .bold)
+            b.backgroundColor = .white
+            b.layer.cornerRadius = 16
+            b.contentEdgeInsets = UIEdgeInsets(top: 10, left: 20, bottom: 10, right: 20)
+            b.translatesAutoresizingMaskIntoConstraints = false
+            b.addTarget(self, action: #selector(openSettings), for: .touchUpInside)
+            view.addSubview(b)
+            NSLayoutConstraint.activate([
+                b.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                b.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 16),
+            ])
+            openSettingsButton = b
+        }
+        openSettingsButton?.isHidden = false
+    }
+
+    private func hidePermissionUI() {
+        openSettingsButton?.isHidden = true
+        if statusLabel.text?.hasPrefix("Camera access is disabled") == true {
+            statusLabel.text = ""
+        }
+    }
+
+    @objc private func openSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url)
+        }
+    }
+
+    private func startWatchdog() {
+        watchdogTimer?.invalidate()
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            if !self.framesSeen && self.session.isRunning {
+                let auth = AVCaptureDevice.authorizationStatus(for: .video)
+                let authStr: String
+                switch auth {
+                case .authorized: authStr = "authorized"
+                case .denied: authStr = "denied"
+                case .restricted: authStr = "restricted"
+                default: authStr = "notDetermined"
+                }
+                NSLog("cfc watchdog: no camera frames. auth=\(authStr) running=\(self.session.isRunning) inputs=\(self.session.inputs.count) outputs=\(self.session.outputs.count)")
+                self.statusLabel.text = "No camera frames yet (auth: \(authStr)).\nTry switching apps and back, or reinstall."
+            }
+        }
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        previewLayer?.frame = view.bounds
+        let bounds = (previewContainer ?? view).bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        previewLayer?.frame = bounds
+        CATransaction.commit()
         guidanceView.frame = view.bounds
         progressView.frame = view.bounds
         updateVideoOrientation()
@@ -98,6 +189,7 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
         previewContainer.backgroundColor = .black
         previewContainer.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(previewContainer)
+        self.previewContainer = previewContainer
         NSLayoutConstraint.activate([
             previewContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             previewContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -207,15 +299,28 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
             self.session.beginConfiguration()
-            self.session.sessionPreset = .hd1920x1080
+            if self.session.canSetSessionPreset(.hd1920x1080) {
+                self.session.sessionPreset = .hd1920x1080
+            } else if self.session.canSetSessionPreset(.high) {
+                self.session.sessionPreset = .high
+            }
 
             guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
                     ?? AVCaptureDevice.default(for: .video) else {
                 self.session.commitConfiguration()
+                DispatchQueue.main.async { [weak self] in
+                    self?.statusLabel.text = "No camera device found"
+                }
                 return
             }
             if let input = try? AVCaptureDeviceInput(device: device), self.session.canAddInput(input) {
                 self.session.addInput(input)
+            } else {
+                self.session.commitConfiguration()
+                DispatchQueue.main.async { [weak self] in
+                    self?.statusLabel.text = "Could not open the camera (input error)"
+                }
+                return
             }
             let output = AVCaptureVideoDataOutput()
             output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)]
@@ -242,10 +347,18 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
     }
 
     private func startSession() {
-        configureSessionIfNeeded()
         sessionQueue.async { [weak self] in
-            guard let self = self, !self.session.isRunning else { return }
-            self.session.startRunning()
+            guard let self = self else { return }
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+            DispatchQueue.main.async {
+                if self.session.isRunning {
+                    self.startWatchdog()
+                } else {
+                    self.statusLabel.text = "Camera session failed to start"
+                }
+            }
         }
     }
 
@@ -275,6 +388,18 @@ final class DecoderViewController: UIViewController, AVCaptureVideoDataOutputSam
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
+        if !framesSeen {
+            framesSeen = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.watchdogTimer?.invalidate()
+                self.watchdogTimer = nil
+                if self.statusLabel.text?.hasPrefix("No camera frames") == true ||
+                   self.statusLabel.text == "Requesting camera access…" {
+                    self.statusLabel.text = ""
+                }
+            }
+        }
         let now = CFAbsoluteTimeGetCurrent()
         if now - lastFrameTime < minFrameInterval { return }
         lastFrameTime = now

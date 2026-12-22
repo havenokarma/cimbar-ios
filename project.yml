@@ -22,8 +22,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.cimbar.camerafilecopy
         PRODUCT_NAME: Cimbar
-        MARKETING_VERSION: "0.6.8"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.6.9"
+        CURRENT_PROJECT_VERSION: "2"
         INFOPLIST_FILE: ios/Info.plist
         SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: ios/Cimbar-Bridging-Header.h
