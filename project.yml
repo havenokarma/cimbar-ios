@@ -1,0 +1,39 @@
+name: Cimbar
+options:
+  bundleIdPrefix: org.cimbar
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+targets:
+  Cimbar:
+    type: application
+    platform: iOS
+    sources:
+      - path: ios
+      - path: web
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.cimbar.camerafilecopy
+        PRODUCT_NAME: Cimbar
+        MARKETING_VERSION: "0.6.8"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_FILE: ios/Info.plist
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: ios/Cimbar-Bridging-Header.h
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/native $(SRCROOT)/ios"
+        LIBRARY_SEARCH_PATHS: "$(SRCROOT)/build-ios/merged"
+        FRAMEWORK_SEARCH_PATHS: "$(SRCROOT)/opencv"
+        OTHER_LDFLAGS: "$(inherited) -lcfc_all -framework opencv2"
+        OTHER_CPLUSPLUSFLAGS: "$(inherited) -std=c++17"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1"
+        ENABLE_BITCODE: "NO"
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+        ONLY_ACTIVE_ARCH: "NO"
+    dependencies: []
