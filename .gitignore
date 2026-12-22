@@ -2,5 +2,7 @@ build-ios/
 opencv/
 build/
 Cimbar.xcodeproj/
-.DS_Store
+.cache/
+tools/
 opencv_headers/
+.DS_Store

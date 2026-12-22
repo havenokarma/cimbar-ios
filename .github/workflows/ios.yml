@@ -3,39 +3,84 @@ name: iOS build
 on:
   push:
     branches: [main, master]
+    paths-ignore:
+      - 'README.md'
+      - 'scripts/host_test/**'
   workflow_dispatch:
+
+# cancel an in-flight build of the same branch when a new commit arrives
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      - name: Show toolchain
-        run: |
-          xcodebuild -version
-          sw_vers
-          uname -m
+      # --- toolchain: XcodeGen binary (cached, ~20 MB, replaces brew install) ---
+      - name: Cache XcodeGen
+        id: cache-xcodegen
+        uses: actions/cache@v4
+        with:
+          path: tools/xcodegen
+          key: xcodegen-2.49.1
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Download OpenCV iOS framework (4.12.0)
+      - name: Download XcodeGen
+        if: steps.cache-xcodegen.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          mkdir -p opencv
-          curl -fL --retry 3 -o /tmp/opencv-ios.zip \
-            https://github.com/opencv/opencv/releases/download/4.12.0/opencv-4.12.0-ios-framework.zip
-          unzip -q /tmp/opencv-ios.zip -d opencv
-          echo "--- opencv layout ---"
-          find opencv -maxdepth 3 | head -40
-          ls opencv/opencv2.framework/Headers | head -20
+          mkdir -p tools/xcodegen
+          curl -fsSL --retry 3 -o /tmp/xcodegen.zip \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen_unpack
+          cp -R /tmp/xcodegen_unpack/xcodegen/. tools/xcodegen/
+
+      - name: Add XcodeGen to PATH
+        run: |
+          chmod +x tools/xcodegen/bin/xcodegen
+          echo "$PWD/tools/xcodegen/bin" >> "$GITHUB_PATH"
+
+      # --- OpenCV iOS framework: cache the zip, unzip is ~5s ---
+      - name: Cache OpenCV zip
+        id: cache-opencv
+        uses: actions/cache@v4
+        with:
+          path: .cache/opencv-ios.zip
+          key: opencv-4.12.0-ios-framework-zip
+
+      - name: Fetch OpenCV iOS framework (4.12.0)
+        run: |
+          set -euo pipefail
+          mkdir -p .cache opencv
+          if [ "${{ steps.cache-opencv.outputs.cache-hit }}" != "true" ]; then
+            curl -fsSL --retry 3 -o .cache/opencv-ios.zip \
+              https://github.com/opencv/opencv/releases/download/4.12.0/opencv-4.12.0-ios-framework.zip
+          fi
+          unzip -q -o .cache/opencv-ios.zip -d opencv
+
+      # --- native libs: rebuild only when C++ sources change ---
+      - name: Cache native libs
+        id: cache-native
+        uses: actions/cache@v4
+        with:
+          path: build-ios/merged/libcfc_all.a
+          key: native-${{ hashFiles('native/**', 'scripts/build-native.sh') }}
 
       - name: Build native libs (libcimbar + bridge) for iOS
-        run: |
-          chmod +x scripts/build-native.sh
-          bash scripts/build-native.sh "$PWD/opencv/opencv2.framework"
+        if: steps.cache-native.outputs.cache-hit != 'true'
+        run: bash scripts/build-native.sh "$PWD/opencv/opencv2.framework"
+
+      # --- Xcode build: cache DerivedData for incremental compiles/links ---
+      - name: Cache DerivedData
+        uses: actions/cache@v4
+        with:
+          path: build/dd
+          key: dd-${{ hashFiles('ios/**', 'web/**', 'project.yml', 'native/**', 'scripts/**') }}
+          restore-keys: |
+            dd-
 
       - name: Generate Xcode project
         run: xcodegen generate
@@ -45,12 +90,13 @@ jobs:
           set -euo pipefail
           xcodebuild -project Cimbar.xcodeproj -scheme Cimbar -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/build/dd" \
             -archivePath "$PWD/build/Cimbar.xcarchive" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            archive | tee /tmp/xcodebuild.log | tail -n 80
+            archive > /tmp/xcodebuild.log 2>&1 || { tail -n 120 /tmp/xcodebuild.log; exit 1; }
+          tail -n 5 /tmp/xcodebuild.log
 
       - name: Package unsigned IPA
-        if: success()
         run: |
           set -euo pipefail
           mkdir -p build/Payload
@@ -61,7 +107,6 @@ jobs:
           shasum -a 256 Cimbar-unsigned.ipa
 
       - name: Upload IPA artifact
-        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: Cimbar-unsigned-ipa
